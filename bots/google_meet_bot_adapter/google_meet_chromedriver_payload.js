@@ -934,6 +934,12 @@ class CaptionManager {
     }
 
     singleCaptionSynced(caption) {
+        window.captionActivityReporter?.captionReceived(caption.deviceId);
+
+        if (!window.initialData.collectCaptions) {
+            return;
+        }
+
         this.captions.set(caption.captionId, caption);
         this.ws.sendClosedCaptionUpdate(caption);
     }
@@ -1176,7 +1182,7 @@ class UserManager {
             return;
 
         for (const user of users) {
-            if (user.isCurrentUser && user.audioMuteRequest?.byDeviceId) {
+            if (user.isCurrentUser && user.audioMuteRequest?.byDeviceId && user.audioMuteRequest.byDeviceId !== user.deviceId) {
                 this.sentBotMediaDeviceStateChangedByOtherParticipant = true;
                 this.ws.sendJson({
                     type: 'BotMediaDeviceStateChangedByOtherParticipant',
@@ -1760,6 +1766,7 @@ const messageTypes = [
     {
         name: 'CreateMeetingDeviceResponse',
         fields: [
+            { name: 'joinState', fieldNumber: 4, type: 'varint' }, // 3 or 5 means in lobby
             { name: 'detectedAsBot', fieldNumber: 36, type: 'varint' }
         ]
     },
@@ -1952,6 +1959,56 @@ function createMessageDecoder(messageType) {
     };
 }
 
+// Polls the DOM for the notice Meet shows when incoming video is set to audio only.
+// Stops once the notice is found or stop() is called.
+class IncomingVideoDisabledNoticeWatcher {
+    static NOTICE_XPATH = '//*[contains(text(), "Incoming video is set to audio only")]';
+    static CHECK_INTERVAL_MS = 500;
+
+    constructor() {
+        this.noticeFound = false;
+        this.checkInterval = null;
+    }
+
+    start() {
+        if (this.checkInterval || this.noticeFound) return;
+        this.checkInterval = setInterval(() => this.check(), IncomingVideoDisabledNoticeWatcher.CHECK_INTERVAL_MS);
+        this.check();
+    }
+
+    stop() {
+        if (!this.checkInterval) return;
+        clearInterval(this.checkInterval);
+        this.checkInterval = null;
+    }
+
+    check() {
+        try {
+            const noticeElement = document.evaluate(
+                IncomingVideoDisabledNoticeWatcher.NOTICE_XPATH,
+                document,
+                null,
+                XPathResult.FIRST_ORDERED_NODE_TYPE,
+                null
+            ).singleNodeValue;
+
+            if (noticeElement) {
+                console.log("IncomingVideoDisabledNoticeWatcher: found incoming video disabled notice");
+                this.noticeFound = true;
+                this.stop();
+            }
+        } catch (error) {
+            console.log("IncomingVideoDisabledNoticeWatcher: error checking for notice", error);
+        }
+    }
+
+    foundNotice() {
+        return this.noticeFound;
+    }
+}
+
+window.incomingVideoDisabledNoticeWatcher = new IncomingVideoDisabledNoticeWatcher();
+
 const ws = new WebSocketClient();
 window.ws = ws;
 const userManager = new UserManager(ws);
@@ -2009,14 +2066,25 @@ new FetchInterceptor(async (response) => {
     if (response.url === createMeetingDeviceUrl || response.url === updateMeetingDeviceUrl) {
         if (!response.ok)
             return;
-        const responseText = await response.text();
-        const decodedData = base64ToUint8Array(responseText);
-        const createDeviceResponse = messageDecoders['CreateMeetingDeviceResponse'](decodedData);
-        const detected = Boolean(createDeviceResponse.detectedAsBot);
-        window.ws?.sendJson({
-            type: 'DetectedAsBot',
-            detected,
-        });
+        try {
+            const responseText = await response.text();
+            const decodedData = base64ToUint8Array(responseText);
+            const createDeviceResponse = messageDecoders['CreateMeetingDeviceResponse'](decodedData);
+            const placedInLobby = createDeviceResponse.joinState === 3 || createDeviceResponse.joinState === 5;
+            if (!placedInLobby)
+                return;
+            const detected = Boolean(createDeviceResponse.detectedAsBot);
+            window.ws?.sendJson({
+                type: 'DetectedAsBot',
+                responseUrl: response.url,
+                detected,
+            });
+        } catch (error) {
+            window.ws?.sendJson({
+                type: 'Error',
+                message: 'Error decoding meeting device response: ' + error.message
+            });
+        }
     }
 });
 
@@ -2496,13 +2564,15 @@ new RTCInterceptor({
         });
       }
 
-       if (dataChannel.label === 'captions' && window.initialData.collectCaptions) {
+       const wantsCaptionEvents = window.initialData.collectCaptions || window.initialData.sendCaptionActivity;
+
+       if (dataChannel.label === 'captions' && wantsCaptionEvents) {
             dataChannel.addEventListener("message", (captionEvent) => {
                 handleCaptionEvent(captionEvent);
             });
         }
 
-        if (dataChannel.label === 'captions_v2' && window.initialData.collectCaptions) {
+        if (dataChannel.label === 'captions_v2' && wantsCaptionEvents) {
              dataChannel.addEventListener("message", (captionEvent) => {
                  handleCaptionEventV2(captionEvent);
              });
