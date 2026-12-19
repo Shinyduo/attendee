@@ -19,6 +19,7 @@ from bots.automatic_leave_configuration import AutomaticLeaveConfiguration
 from bots.bot_adapter import BotAdapter
 from bots.bot_controller.bot_websocket_client_manager import BotWebsocketClientManager
 from bots.bot_controller.main_thread_executor import MainThreadExecutor
+from bots.bot_launchers import launcher_for_this_bot
 from bots.bot_sso_utils import create_google_meet_sign_in_session
 from bots.bots_api_utils import BotCreationSource
 from bots.external_callback_utils import get_zoom_tokens
@@ -76,7 +77,7 @@ from .bot_resource_snapshot_taker import BotResourceSnapshotTaker
 from .closed_caption_manager import ClosedCaptionManager
 from .grouped_closed_caption_manager import GroupedClosedCaptionManager
 from .gstreamer_pipeline import GstreamerPipeline
-from .media_capture_health_monitor import CaptionsWithoutPerParticipantAudioCheck, MediaCaptureHealthMonitor, MediaCaptureIssue, MediaCaptureIssueType
+from .media_capture_health_monitor import CaptionsWithoutPerParticipantAudioCheck, MediaCaptureHealthMonitor, MediaCaptureIssue, MediaCaptureIssueType, ParticipantCaptionsWithoutAudioCheck
 from .per_participant_non_streaming_audio_input_manager import PerParticipantNonStreamingAudioInputManager
 from .per_participant_streaming_audio_input_manager import PerParticipantStreamingAudioInputManager
 from .pipeline_configuration import PipelineConfiguration
@@ -121,6 +122,41 @@ class BotController:
     def save_utterances_for_closed_captions(self):
         return self.get_recording_transcription_provider() == TranscriptionProviders.CLOSED_CAPTION_FROM_PLATFORM
 
+    # Arali fork: Google Meet bots transcribed from per-participant audio also keep Meet's own closed captions, as a backup.
+    # Meet sometimes stops delivering one participant's audio to the bot for the rest of the call (seen when a participant
+    # starts screen sharing), so that part of the transcript is lost. Meet makes captions on its servers, so they keep
+    # arriving. The transcript API fills those gaps from the captions; see backfill_transcript_with_closed_captions.
+    def save_backup_closed_captions(self):
+        return self.save_utterances_for_individual_audio_chunks()
+
+    def get_google_meet_upsert_caption_callback(self):
+        if self.save_utterances_for_closed_captions():
+            return self.closed_caption_manager.upsert_caption
+        if self.save_backup_closed_captions():
+            return self.upsert_backup_closed_caption
+        return None
+
+    def upsert_backup_closed_caption(self, caption_data):
+        self.closed_caption_manager.upsert_caption(caption_data)
+        participant_uuid = caption_data.get("deviceId")
+        if participant_uuid and getattr(self, "participant_captions_without_audio_check", None):
+            timestamp = time.time()
+            GLib.idle_add(lambda: self.participant_captions_without_audio_check.record_caption(participant_uuid, timestamp))
+
+    # Called for every per-participant audio chunk, from the adapter's thread, so it only stores a timestamp
+    def record_participant_audio_seen(self, speaker_id, chunk_time, chunk_bytes):
+        self.participant_audio_last_seen_at[speaker_id] = time.time()
+
+    def evaluate_participant_captions_without_audio_check(self):
+        if not getattr(self, "participant_captions_without_audio_check", None):
+            return
+        for participant_uuid, seconds_of_captions in self.participant_captions_without_audio_check.evaluate():
+            participant = Participant.objects.filter(bot=self.bot_in_db, uuid=participant_uuid).first()
+            participant_name = participant.full_name if participant else participant_uuid
+            message = f"Closed captions show {participant_name} speaking for {round(seconds_of_captions / 60)} minutes, but none of their audio reached the bot in that time. Their part of the transcript is being filled in from the meeting's closed captions."
+            logger.error(f"Media capture issue detected: {message}")
+            BotLogManager.create_bot_log_entry(bot=self.bot_in_db, level=BotLogEntryLevels.WARNING, entry_type=BotLogEntryTypes.PER_PARTICIPANT_AUDIO_CAPTURE_FAILURE, message=message)
+
     def should_capture_audio_chunks(self):
         return self.save_utterances_for_individual_audio_chunks() or self.bot_in_db.record_async_transcription_audio_chunks()
 
@@ -140,6 +176,9 @@ class BotController:
 
         if self.should_capture_audio_chunks():
             sinks.append(("per-participant audio input manager", self.per_participant_audio_input_manager().add_chunk))
+        # getattr: tests build BotControllers without running the code that sets this
+        if getattr(self, "participant_captions_without_audio_check", None):
+            sinks.append(("participant audio tracker", self.record_participant_audio_seen))
         if self.pipeline_configuration.websocket_stream_per_participant_audio:
             sinks.append(("websocket client", self.send_per_participant_audio_chunk_to_websocket_client))
         if self.pipeline_configuration.room_sync_stream_per_participant_audio:
@@ -218,7 +257,7 @@ class BotController:
             wants_any_video_frames_callback=None,
             add_mixed_audio_chunk_callback=self.add_mixed_audio_chunk_callback if self.pipeline_configuration.websocket_stream_audio else None,
             add_per_participant_video_frame_callback=self.add_per_participant_video_frame_callback if self.pipeline_configuration.websocket_stream_per_participant_video else None,
-            upsert_caption_callback=self.closed_caption_manager.upsert_caption if self.save_utterances_for_closed_captions() else None,
+            upsert_caption_callback=self.get_google_meet_upsert_caption_callback(),
             upsert_chat_message_callback=self.on_new_chat_message,
             add_participant_event_callback=self.on_new_participant_event,
             automatic_leave_configuration=self.automatic_leave_configuration,
@@ -912,6 +951,7 @@ class BotController:
 
     def __init__(self, bot_id):
         self.bot_in_db = self.get_bot_with_db_retry(bot_id)
+        self.bot_launcher = launcher_for_this_bot()
         self.cleanup_called = False
         self.run_called = False
 
@@ -933,6 +973,8 @@ class BotController:
         self.main_thread_executor = MainThreadExecutor()
 
         self.media_capture_health_monitor = None
+        self.participant_audio_last_seen_at = {}
+        self.participant_captions_without_audio_check = None
 
     def get_pipeline_configuration(self):
         if self.bot_in_db.rtmp_destination_url():
@@ -1119,6 +1161,11 @@ class BotController:
 
         self.media_capture_health_monitor = self.create_media_capture_health_monitor()
 
+        self.participant_audio_last_seen_at = {}
+        self.participant_captions_without_audio_check = None
+        if self.get_meeting_type() == MeetingTypes.GOOGLE_MEET and self.save_backup_closed_captions():
+            self.participant_captions_without_audio_check = ParticipantCaptionsWithoutAudioCheck(get_last_audio_time=self.participant_audio_last_seen_at.get)
+
         self.adapter = self.get_bot_adapter()
 
         self.audio_output_manager = AudioOutputManager(
@@ -1148,7 +1195,7 @@ class BotController:
                 play_bot_output_media_stream_callback=self.adapter.webpage_streamer_play_bot_output_media_stream,
                 stop_bot_output_media_stream_callback=self.adapter.webpage_streamer_stop_bot_output_media_stream,
                 on_message_that_webpage_streamer_connection_can_start_callback=self.on_message_that_webpage_streamer_connection_can_start,
-                webpage_streamer_service_hostname=self.bot_in_db.k8s_webpage_streamer_service_hostname(),
+                webpage_streamer_service_hostname=self.bot_launcher.webpage_streamer_hostname(self.bot_in_db),
             )
             self.webpage_streamer_manager.init()
 
@@ -1447,8 +1494,8 @@ class BotController:
         return False
 
     def bot_was_restarted_instead_of_terminated(self):
-        # Only relevant for Kubernetes-launched bots
-        if settings.LAUNCH_BOT_METHOD != "kubernetes":
+        # Only relevant for bots whose launcher can relaunch them
+        if not self.bot_launcher.supports_relaunch:
             return False
 
         if os.getenv("RESTART_PREJOIN_TERMINATED_BOTS", "false") != "true":
@@ -1641,6 +1688,7 @@ class BotController:
 
             # Check that media is being captured
             self.media_capture_health_monitor.evaluate()
+            self.evaluate_participant_captions_without_audio_check()
 
             # Check if auto-leave conditions are met
             self.adapter.check_auto_leave_conditions()
@@ -1737,6 +1785,11 @@ class BotController:
                 "sample_rate": None,
             },
         )
+
+        # Backup captions (see save_backup_closed_captions) are not the transcript, so they don't send transcript webhooks
+        # or move the transcription state; the per-participant transcription drives both.
+        if not self.save_utterances_for_closed_captions():
+            return
 
         # Create webhook event
         trigger_webhook(
@@ -2060,7 +2113,7 @@ class BotController:
             logger.exception("Error saving bot pod logs")
 
     def save_bot_pod_logs_with_no_error_handling(self):
-        if not settings.IS_A_BOT_POD:
+        if not self.bot_launcher.supports_saving_bot_logs_to_dashboard:
             return
 
         if not settings.SAVE_BOT_LOGS_TO_DASHBOARD:
@@ -2296,15 +2349,14 @@ class BotController:
                 self.cleanup()
                 return
 
-            launch_bot_method = settings.LAUNCH_BOT_METHOD
-            if launch_bot_method != "kubernetes":
+            if not self.bot_launcher.supports_relaunch:
                 BotEventManager.create_event(
                     bot=self.bot_in_db,
                     event_type=BotEventTypes.FATAL_ERROR,
                     event_sub_type=BotEventSubTypes.FATAL_ERROR_UI_ELEMENT_NOT_FOUND,
                     event_metadata={
                         "blocked_by_platform_repeatedly": True,
-                        "launch_bot_method": launch_bot_method,
+                        "launch_bot_method": self.bot_launcher.method,
                     },
                 )
                 self.cleanup()
