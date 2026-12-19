@@ -103,3 +103,51 @@ class MediaCaptureHealthMonitor:
                 logger.exception(f"Error running {type(check).__name__}. It will not run again for this bot.")
                 if check in self.checks:
                     self.checks.remove(check)
+
+
+class ParticipantCaptionsWithoutAudioCheck:
+    """Per-participant version of CaptionsWithoutPerParticipantAudioCheck, for bots that keep closed captions as a backup transcript.
+
+    The meeting-wide check is reset by anyone's audio, so it misses the case where one participant's audio stops reaching the bot
+    while everyone else's still does (seen on Google Meet when a participant starts screen sharing: their audio and video stop
+    arriving for the rest of the call). Meet generates captions on its servers and tags each one with the speaker's device, so a
+    participant who keeps getting captions while none of their audio reaches the bot has lost their audio in the bot."""
+
+    MIN_SECONDS_OF_CAPTIONS = 120
+    MIN_CAPTION_UPDATES = 5
+
+    def __init__(self, get_last_audio_time: Callable[[str], float | None]):
+        self.get_last_audio_time = get_last_audio_time
+        # participant uuid -> timestamps of caption updates received since that participant's audio was last seen
+        self.caption_timestamps_since_last_audio = {}
+        self.reported_participant_uuids = set()
+
+    def record_caption(self, participant_uuid: str, timestamp: float):
+        if participant_uuid in self.reported_participant_uuids:
+            return
+        last_audio_time = self.get_last_audio_time(participant_uuid)
+        timestamps = self.caption_timestamps_since_last_audio.get(participant_uuid, [])
+        if last_audio_time is not None:
+            timestamps = [t for t in timestamps if t > last_audio_time]
+        timestamps.append(timestamp)
+        self.caption_timestamps_since_last_audio[participant_uuid] = timestamps
+
+    # Returns (participant uuid, seconds of captions without audio) for each participant newly found to have lost their audio.
+    # Each participant is reported at most once per bot.
+    def evaluate(self) -> list[tuple[str, int]]:
+        newly_failed = []
+        for participant_uuid, timestamps in self.caption_timestamps_since_last_audio.items():
+            if participant_uuid in self.reported_participant_uuids:
+                continue
+            last_audio_time = self.get_last_audio_time(participant_uuid)
+            if last_audio_time is not None:
+                timestamps = [t for t in timestamps if t > last_audio_time]
+                self.caption_timestamps_since_last_audio[participant_uuid] = timestamps
+            if len(timestamps) < self.MIN_CAPTION_UPDATES:
+                continue
+            seconds_of_captions = timestamps[-1] - timestamps[0]
+            if seconds_of_captions < self.MIN_SECONDS_OF_CAPTIONS:
+                continue
+            self.reported_participant_uuids.add(participant_uuid)
+            newly_failed.append((participant_uuid, round(seconds_of_captions)))
+        return newly_failed

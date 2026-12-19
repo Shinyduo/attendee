@@ -65,7 +65,7 @@ from .serializers import (
 )
 from .tasks import process_async_transcription
 from .throttling import ProjectPostThrottle
-from .utils import split_utterances_on_turn_taking
+from .utils import backfill_transcript_with_closed_captions, split_utterances_on_turn_taking
 
 TokenHeaderParameter = [
     OpenApiParameter(
@@ -796,10 +796,12 @@ class TranscriptView(APIView):
                     return Response({"error": f"Async transcription {async_transcription.object_id} is not complete or failed. It is in state {AsyncTranscriptionStates.state_to_api_code(async_transcription.state)}"}, status=status.HTTP_400_BAD_REQUEST)
 
             # Get all utterances with transcriptions, sorted by timeline
-            utterances_query = Utterance.objects.select_related("participant").filter(recording=recording, transcription__isnull=False, async_transcription=async_transcription)
+            # Arali fork: untranscribed utterances are loaded too, so they count as transcript coverage for the closed caption backfill
+            utterances_query = Utterance.objects.select_related("participant").filter(recording=recording, async_transcription=async_transcription)
 
             # Apply updated_after filter if provided
             updated_after = request.query_params.get("updated_after")
+            updated_after_datetime = None
             if updated_after:
                 try:
                     updated_after_datetime = parse_datetime(str(updated_after))
@@ -811,10 +813,13 @@ class TranscriptView(APIView):
                         {"error": "Invalid updated_after format. Use ISO 8601 format (e.g., 2024-01-18T12:34:56Z)"},
                         status=status.HTTP_400_BAD_REQUEST,
                     )
-                utterances_query = utterances_query.filter(updated_at__gt=updated_after_datetime)
 
-            # Apply ordering
-            utterances = utterances_query.order_by("timestamp_ms")
+            # Arali fork: drop backup closed captions, except where they fill a gap in a participant's transcript.
+            # Computed over the whole transcript, so updated_after is applied afterwards.
+            utterances = backfill_transcript_with_closed_captions(recording, utterances_query.order_by("timestamp_ms"))
+            utterances = [utterance for utterance in utterances if utterance.transcription is not None]
+            if updated_after_datetime:
+                utterances = [utterance for utterance in utterances if utterance.updated_at > updated_after_datetime]
 
             # Format the response, skipping empty transcriptions
             transcript_data = [

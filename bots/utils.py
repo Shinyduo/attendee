@@ -1,3 +1,4 @@
+import bisect
 import io
 import logging
 import re
@@ -14,6 +15,7 @@ from .models import (
     ParticipantEvent,
     ParticipantEventTypes,
     TranscriptionProviders,
+    Utterance,
     WebhookTriggerTypes,
 )
 from .templatetags.bot_filters import participant_color as compute_participant_color
@@ -462,8 +464,69 @@ class AggregatedUtterance:
         self.duration_ms += utterance.duration_ms
 
 
+# A backup caption is only used where the participant's own transcript has nothing within this many ms of it
+CLOSED_CAPTION_BACKFILL_MARGIN_MS = 3000
+
+
+def backfill_transcript_with_closed_captions(recording, utterances):
+    """Arali fork. Google Meet bots transcribed from per-participant audio also store Meet's closed captions as a backup
+    (see BotController.save_backup_closed_captions). Returns the transcript utterances, sorted by timestamp_ms: every
+    non-caption utterance, plus each backup caption whose speaker has no non-caption utterance within
+    CLOSED_CAPTION_BACKFILL_MARGIN_MS of it. That fills the stretches where a participant's audio never reached the bot,
+    without duplicating anything that was transcribed. Empty transcriptions still count as coverage: they mean audio arrived.
+
+    When the recording's transcript is the closed captions themselves, they are returned unchanged."""
+    utterances = list(utterances)
+    if recording.transcription_provider == TranscriptionProviders.CLOSED_CAPTION_FROM_PLATFORM:
+        return sorted(utterances, key=lambda u: u.timestamp_ms)
+
+    captions = [u for u in utterances if u.source == Utterance.Sources.CLOSED_CAPTION_FROM_PLATFORM]
+    transcribed = [u for u in utterances if u.source != Utterance.Sources.CLOSED_CAPTION_FROM_PLATFORM]
+    if not captions:
+        return sorted(transcribed, key=lambda u: u.timestamp_ms)
+
+    # participant id -> sorted (start_ms, end_ms) of their transcribed utterances
+    coverage = {}
+    for u in transcribed:
+        coverage.setdefault(u.participant_id, []).append((u.timestamp_ms, u.timestamp_ms + (u.duration_ms or 0)))
+    coverage_starts = {}
+    longest = {}
+    for participant_id, intervals in coverage.items():
+        intervals.sort()
+        coverage_starts[participant_id] = [start for start, _ in intervals]
+        longest[participant_id] = max(end - start for start, end in intervals)
+
+    def is_covered(caption):
+        intervals = coverage.get(caption.participant_id)
+        if not intervals:
+            return False
+        window_start = caption.timestamp_ms - CLOSED_CAPTION_BACKFILL_MARGIN_MS
+        window_end = caption.timestamp_ms + (caption.duration_ms or 0) + CLOSED_CAPTION_BACKFILL_MARGIN_MS
+        starts = coverage_starts[caption.participant_id]
+        # Only intervals starting before window_end can overlap, and none longer than the longest can start earlier than this
+        i = bisect.bisect_left(starts, window_start - longest[caption.participant_id])
+        while i < len(intervals) and intervals[i][0] <= window_end:
+            if intervals[i][1] >= window_start:
+                return True
+            i += 1
+        return False
+
+    backfill = []
+    for caption in captions:
+        if not (caption.transcription or {}).get("transcript"):
+            continue
+        if is_covered(caption):
+            continue
+        caption.transcription = {**caption.transcription, "backfilled_from": "meeting_closed_captions"}
+        backfill.append(caption)
+
+    if backfill:
+        logger.info(f"Filled {len(backfill)} transcript gaps from closed captions for recording {recording.object_id}")
+    return sorted(transcribed + backfill, key=lambda u: u.timestamp_ms)
+
+
 def generate_aggregated_utterances(recording, async_transcription=None):
-    utterances_sorted = sorted(recording.utterances.filter(async_transcription=async_transcription).all(), key=lambda x: x.timestamp_ms)
+    utterances_sorted = backfill_transcript_with_closed_captions(recording, recording.utterances.filter(async_transcription=async_transcription).all())
 
     aggregated_utterances = []
     current_aggregated_utterance = None
@@ -883,7 +946,6 @@ split the first speaker's utterance at the pause point. This produces
 cleaner turn-by-turn conversation ordering.
 """
 
-import bisect
 import copy
 from typing import Any
 
